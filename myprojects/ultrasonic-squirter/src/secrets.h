@@ -5,8 +5,12 @@
 #ifndef SECRETS_H
 #define SECRETS_H
 
-const char *gcmEmail = "";
-const char *gcmPrivateKey = "";
-const char *userUid = "";
+#define ADMIN_USER ""
+#define ADMIN_PASS ""
+#define MQTT_URL ""
+#define MQTT_USER ""
+#define MQTT_PASS ""
+
+const char cacert[] = "";
 
 #endif //SECRETS_H
