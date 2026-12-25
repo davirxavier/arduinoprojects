@@ -7,11 +7,8 @@
 #include <capacitance.h>
 #include <secrets.h>
 
-// #define EMBER_ENABLE_DEBUG_LOG
-// #define EMBER_ENABLE_LOGGING
-#define EMBER_CHANNEL_COUNT 5
-#include <EmberIot.h>
-#include <EmberIotNotifications.h>
+#define MQTTO_ENABLE_LOGGING
+#include <Mosquetteer.h>
 
 #define TRIGGER_PIN 8
 #define ECHO_PIN 7
@@ -19,18 +16,15 @@
 #define PING_DELAY_MS 50
 #define PING_READINGS 30
 #define PING_IGNORE_OUTLIERS 7
-#define MAX_PUMP_ON_TIME 200
-#define MIN_PUMP_ON_TIME 100
 
-#define EMBER_BOARD_ID 0
-#define POWER_CHANNEL 0
-#define MAX_DIST_CHANNEL 1
-#define PUMP_ON_TIME_CHANNEL 2
-#define MAX_PUMP_POWER_CHANNEL 3
-#define MIN_PUMP_POWER_CHANNEL 4
-#define STATUS_CHANNEL 5
-
+#define POWER_ID "power"
+#define EVENT_ID "events"
 #define MIN_DISTANCE_CM 10
+
+const char *events[] = {
+    "SCAN_ERROR"
+};
+constexpr int eventsLen = 1;
 
 enum Status
 {
@@ -45,14 +39,6 @@ const char *deviceName = "Esguichar";
 constexpr char boardName[] = "ESP-SQUIRTER-1";
 constexpr char apPass[] = "adminadmin";
 
-ESP_CONFIG_PAGE::EnvVar* user = new ESP_CONFIG_PAGE::EnvVar("USER", "");
-ESP_CONFIG_PAGE::EnvVar* pass = new ESP_CONFIG_PAGE::EnvVar("PASSWORD", "");
-ESP_CONFIG_PAGE::EnvVar* rtdbUrl = new ESP_CONFIG_PAGE::EnvVar("RTDB_URL", "");
-ESP_CONFIG_PAGE::EnvVar* emberUser = new ESP_CONFIG_PAGE::EnvVar("EMBER_USER", "");
-ESP_CONFIG_PAGE::EnvVar* emberPassword = new ESP_CONFIG_PAGE::EnvVar("EMBER_PASSWORD", "");
-ESP_CONFIG_PAGE::EnvVar* webapiKey = new ESP_CONFIG_PAGE::EnvVar("EMBER_WEBAPI_KEY", "");
-ESP_CONFIG_PAGE::EnvVar* deviceId = new ESP_CONFIG_PAGE::EnvVar("EMBER_DEVICE_ID", "");
-
 NewPing sonar(TRIGGER_PIN, ECHO_PIN, 200);
 
 unsigned long squirtTimeout = 0;
@@ -60,73 +46,15 @@ uint8_t successiveSquirtCount = 0;
 unsigned long successiveSquirtResetTimer = 0;
 
 ESP_CONFIG_PAGE::WEBSERVER_T server(80);
-EmberIot* ember = nullptr;
-FCMEmberNotifications emberNotification(gcmEmail, gcmPrivateKey);
+Mosquetteer mqtt;
 
 bool isOn = true;
 
-unsigned long lastSentNotification = 0;
-
-int pumpOnTime = 50;
-int minPower = 1;
-int maxPower = 50;
-int triggerDistanceCm = 45;
+constexpr int pumpOnTime = 400;
+constexpr int minPower = 90;
+constexpr int maxPower = 100;
+constexpr int triggerDistanceCm = 42;
 unsigned long timesReadingZero = 0;
-
-// On/off
-EMBER_CHANNEL_CB(0)
-{
-    int val = prop.toInt();
-    if (val == EMBER_BUTTON_ON)
-    {
-        isOn = true;
-    }
-    else
-    {
-        isOn = false;
-        ledcWrite(PUMP_PIN, 0);
-    }
-}
-
-// Max distance cm
-EMBER_CHANNEL_CB(1)
-{
-    double val = prop.toDouble();
-    if (val > 0 && val < 200)
-    {
-        triggerDistanceCm = val;
-    }
-}
-
-// Pump on time
-EMBER_CHANNEL_CB(2)
-{
-    int time = prop.toInt();
-    if (time > 50 && time < 1000)
-    {
-        pumpOnTime = time;
-    }
-}
-
-// Max pump power
-EMBER_CHANNEL_CB(3)
-{
-    int val = prop.toInt();
-    if (val > 0 && val <= 100)
-    {
-        maxPower = val;
-    }
-}
-
-// Min pump power
-EMBER_CHANNEL_CB(4)
-{
-    int val = prop.toInt();
-    if (val > 0 && val <= 100)
-    {
-        minPower = val;
-    }
-}
 
 bool hasValue(const char* str)
 {
@@ -202,8 +130,7 @@ void usTask(void *arg)
                 if (currentStatus != SQUIRT_SCAN_ERROR)
                 {
                     currentStatus = SQUIRT_SCAN_ERROR;
-                    ember->channelWrite(STATUS_CHANNEL, SQUIRT_SCAN_ERROR);
-                    emberNotification.send(deviceName, "Erro ao realizar leitura do sensor ultrassônico.");
+                    mqtt.sendState(EVENT_ID, events[0]);
                 }
             }
             else if (average < triggerDistanceCm) {
@@ -218,19 +145,7 @@ void usTask(void *arg)
 
                 successiveSquirtCount++;
                 successiveSquirtResetTimer = millis();
-
-                if (millis() - lastSentNotification > 10000)
-                {
-                    char buf[128];
-                    sprintf(buf, "Objeto detectado a %ldcm, esguichando!", average);
-                    emberNotification.send(deviceName, buf);
-                    lastSentNotification = millis();
-                }
-
-                if (currentStatus == SQUIRT_SCAN_ERROR)
-                {
-                    ember->channelWrite(STATUS_CHANNEL, SQUIRT_SCANNING);
-                }
+                currentStatus = SQUIRT_SCANNING;
             }
 
             currentReading = 0;
@@ -242,8 +157,6 @@ void usTask(void *arg)
 
 void setup()
 {
-    EmberIotShared::timezoneOffsetSeconds = -(3600*3);
-
 #ifdef ENABLE_LOGGING
     Serial.begin(115200);
 #endif
@@ -253,35 +166,25 @@ void setup()
     ESP_CONFIG_PAGE::setAPConfig(boardName, apPass);
     ESP_CONFIG_PAGE::tryConnectWifi(false, 5000);
 
-    ESP_CONFIG_PAGE::addEnvVar(user);
-    ESP_CONFIG_PAGE::addEnvVar(pass);
-    ESP_CONFIG_PAGE::addEnvVar(rtdbUrl);
-    ESP_CONFIG_PAGE::addEnvVar(emberUser);
-    ESP_CONFIG_PAGE::addEnvVar(emberPassword);
-    ESP_CONFIG_PAGE::addEnvVar(webapiKey);
-    ESP_CONFIG_PAGE::addEnvVar(deviceId);
-    ESP_CONFIG_PAGE::setAndUpdateEnvVarStorage(new ESP_CONFIG_PAGE::LittleFSKeyValueStorage("/envfinal"));
-
-    ESP_CONFIG_PAGE::initModules(&server, user->value, pass->value, boardName);
+    ESP_CONFIG_PAGE::initModules(&server, ADMIN_USER, ADMIN_PASS, boardName);
     server.begin();
 
-    if (hasValue(rtdbUrl->value) &&
-        hasValue(emberUser->value) &&
-        hasValue(emberPassword->value) &&
-        hasValue(webapiKey->value) &&
-        hasValue(deviceId->value))
-    {
-        ember = new EmberIot(rtdbUrl->value,
-                             deviceId->value,
-                             emberUser->value,
-                             emberPassword->value,
-                             webapiKey->value);
-        ember->init();
-        // ember->channelWrite(POWER_CHANNEL, isOn ? EMBER_BUTTON_ON : EMBER_BUTTON_OFF);
-    }
+    mqtt.setClientConfig(MQTT_URL, MQTT_USER, MQTT_PASS);
+    mqtt.setDeviceInfo("esp_sqrt", "Squirter");
+    mqtt.setTlsConfig(cacert);
 
-    emberNotification.init(userUid);
-    emberNotification.send(deviceName, "Esguichador online.");
+    mqtt.define(POWER_ID, "Power", MosquetteerShared::SWITCH, nullptr);
+    mqtt.onCommand(POWER_ID, [](const MosquetteerProp &prop)
+    {
+        isOn = prop.isOnState();
+        mqtt.sendState(POWER_ID, prop.isOnState());
+    });
+
+    MosquetteerShared::EventConfig eventConfig{};
+    eventConfig.eventTypes = events;
+    eventConfig.eventTypeCount = eventsLen;
+    mqtt.define(EVENT_ID, "Events", MosquetteerShared::EVENT, &eventConfig);
+    mqtt.begin();
 
     ledcAttach(PUMP_PIN, 500, 8);
     ledcWrite(PUMP_PIN, 0);
@@ -301,14 +204,4 @@ void loop()
 {
     server.handleClient();
     ESP_CONFIG_PAGE::loop();
-
-    if (WiFi.status() == WL_CONNECTED)
-    {
-        emberNotification.loop();
-
-        if (ember != nullptr)
-        {
-            ember->loop();
-        }
-    }
 }
